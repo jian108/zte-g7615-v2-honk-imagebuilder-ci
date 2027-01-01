@@ -131,8 +131,7 @@ done
 # honk 依赖与 PON/FTTR 至少 =m 进 IB 包仓库供打包选入；
 # DEVICE_PACKAGES 的 =m 包不在 generic manifest，defconfig 后就断言
 for sym in CONFIG_PACKAGE_ca-bundle CONFIG_PACKAGE_v2ray-geoip \
-  CONFIG_PACKAGE_v2ray-geosite CONFIG_PACKAGE_zoneinfo-asia \
-  CONFIG_PACKAGE_luci-compat CONFIG_PACKAGE_kmod-sched-core \
+  CONFIG_PACKAGE_v2ray-geosite CONFIG_PACKAGE_kmod-sched-core \
   CONFIG_PACKAGE_kmod-sched-bpf CONFIG_PACKAGE_kmod-veth \
   CONFIG_PACKAGE_zte-pon-tools CONFIG_PACKAGE_luci-app-zte-pon \
   CONFIG_PACKAGE_zte-fttrd CONFIG_PACKAGE_luci-app-zte-fttr; do
@@ -140,7 +139,7 @@ for sym in CONFIG_PACKAGE_ca-bundle CONFIG_PACKAGE_v2ray-geoip \
 done
 # 冲突对/不需要的核心：defconfig 不报错，rootfs 组装 apk 才失败
 for sym in CONFIG_PACKAGE_dnsmasq CONFIG_PACKAGE_firewall CONFIG_PACKAGE_ip-tiny \
-  CONFIG_PACKAGE_honk CONFIG_PACKAGE_luci-app-honk CONFIG_PACKAGE_dae \
+  CONFIG_PACKAGE_daed CONFIG_PACKAGE_luci-app-daed CONFIG_PACKAGE_dae \
   CONFIG_PACKAGE_mihomo CONFIG_PACKAGE_sing-box; do
   if grep -qx "${sym}=y" .config; then echo "::error::${sym}=y conflict/unwanted"; fail=1; fi
 done
