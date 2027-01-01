@@ -306,8 +306,10 @@ jobs:
           # pon/fttr 是 DEVICE_PACKAGES 的 =m 包，不在 generic manifest，
           # 查 bin/packages apk（进 IB 包仓库供 package-image 选入）
           for p in zte-pon-tools luci-app-zte-pon zte-fttrd luci-app-zte-fttr v2ray-geoip v2ray-geosite kmod-nft-core kmod-nfnetlink-queue kmod-nf-conntrack; do
-            found="$(find openwrt/bin/packages -name "${p}*.apk" -print -quit || true)"
-            [ -n "$found" ] || { echo "::error::$p apk not in bin/packages (missing from IB repo)"; exit 1; }
+            # kmod-* apk 在 bin/targets/<target>/<subtarget>/packages，
+            # 不在 bin/packages（arch 包）；两处都查（run #2 倒在此）
+            found="$(find openwrt/bin/packages openwrt/bin/targets/zte/zx279133/packages -name "${p}*.apk" -print -quit 2>/dev/null || true)"
+            [ -n "$found" ] || { echo "::error::$p apk not in bin/packages or target packages (missing from IB repo)"; exit 1; }
             echo "OK $p: $found"
           done
           for dev in zte_g7615 zte_g7615v2; do
