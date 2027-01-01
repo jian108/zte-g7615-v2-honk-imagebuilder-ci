@@ -1,0 +1,328 @@
+name: Build ZTE ImageBuilder (one-time full build, honk)
+# 一次全编产 standalone ImageBuilder（fxfall/ZWRT 双机 + daeuniverse honk/doona）；
+# 之后 package-image 分钟级打包。
+# 源码钉 run #1 成功时的 next 提交 8c7d5d7d：fxfall 已删 next 分支
+# （run #2/#4 checkout fetch 失败），master 已把双机拆到 zx279132/
+# zx279133 两个 subtarget（run #5 defconfig 丢 zte_g7615 profile），
+# 单 IB 双机只能用钉住的 next 树；toolchain 缓存 key 绑 source_sha，
+# 钉同一 SHA 可命中 run #1 缓存。
+"on":
+  workflow_dispatch:
+    inputs:
+      source_repo: {description: "ZWRT repo", required: true, default: "fxfall/ZWRT"}
+      source_ref: {description: "ZWRT ref (pinned next SHA)", required: true, default: "8c7d5d7d8e35ba95b1d488324064ae93f624ff80"}
+      honk_repo: {description: "honk 本体源码仓库", required: true, default: "daeuniverse/honk"}
+      honk_ref: {description: "honk tag", required: true, default: "v0.1.0-beta.8"}
+      disable_flow_offload: {description: "首启关 flow offload（honk TC 分流）", required: true, type: boolean, default: true}
+permissions: {contents: write}  # gh release create 需要
+concurrency: {group: "build-zte-honk-imagebuilder-${{ github.ref }}", cancel-in-progress: false}
+env: {TZ: Asia/Shanghai, GIT_TERMINAL_PROMPT: "0", CCACHE_DIR: "${{ github.workspace }}/openwrt/.ccache", CCACHE_BASEDIR: "${{ github.workspace }}/openwrt"}
+  # 不要设 RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS（honk-ebpf .BTF 会丢）；
+  # 不要设 HONK_VERSION_OVERRIDE。
+jobs:
+  build:
+    name: ZTE G7615+G7615V2 (zte/zx279133) honk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: ci, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ inputs.source_repo }}", ref: "${{ inputs.source_ref }}", path: openwrt, fetch-depth: 1, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ inputs.honk_repo }}", ref: "${{ inputs.honk_ref }}", path: honk-src, fetch-depth: 1, persist-credentials: false}
+      # daeuniverse 包定义钉 dc67143（2026-12-30 核查 main HEAD），避免浮动
+      - uses: actions/checkout@v4
+        with: {repository: "daeuniverse/openwrt-packages", ref: "dc6714316c6a56522da8395e6c18e6122541954e", path: owrt-packages, fetch-depth: 1, persist-credentials: false}
+      - id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import tomllib, pathlib
+          honk = pathlib.Path("honk-src")
+          stable = tomllib.loads((honk/"rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          ebpf = tomllib.loads((honk/"crates/honk-ebpf/rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          print("HONK_VERSION=0.1.0_beta8")
+          print("HONK_GIT_TAG=v0.1.0-beta.8")
+          print(f"RUST_STABLE={stable}")
+          print(f"RUST_EBPF={ebpf}")
+          print(f"RUSTUP_TOOLCHAIN={stable}")
+          PY
+          {
+            echo "source_sha=$(git -C openwrt rev-parse HEAD)"
+            echo "honk_sha=$(git -C honk-src rev-parse HEAD)"
+            echo "packages_sha=$(git -C owrt-packages rev-parse HEAD)"
+            echo "stable=$(grep -oP '^channel\s*=\s*"\K[^"]+' honk-src/rust-toolchain.toml)"
+            echo "ebpf=$(grep -oP '^channel\s*=\s*"\K[^"]+' honk-src/crates/honk-ebpf/rust-toolchain.toml)"
+          } >> "$GITHUB_OUTPUT"
+          grep -q '0.1.0_beta8' owrt-packages/honk/Makefile
+          grep -q 'v0.1.0-beta.8' owrt-packages/honk/Makefile
+          grep -q 'honk-geodata' owrt-packages/honk/Makefile
+          git -C openwrt log -1 --oneline
+          git -C honk-src log -1 --oneline
+          cat openwrt/feeds.conf.default
+      - name: Free disk
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /swapfile /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /usr/share/swift || true
+          sudo docker image prune -af || true; sudo apt-get clean || true; df -h /
+      - name: Install deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang clang-18 lld-18 llvm-18 cmake cpio curl device-tree-compiler ecj fastjar file flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libclang-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip-full pahole patch pkgconf python3 python3-setuptools python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          ccache --max-size=5G; ccache --set-config=compression=true; ccache -z || true
+      # cache save/restore 路径逐字一致且分开存（合并路径 restore 单路径必 miss）
+      - uses: actions/cache/restore@v4
+        with: {path: openwrt/dl, key: "dl-zte-honk-ib-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default') }}", restore-keys: "dl-zte-honk-ib-\ndl-zte-ib-\ndl-zwrt-"}
+      - uses: actions/cache/restore@v4
+        with: {path: openwrt/.ccache, key: "ccache-zte-honk-ib-${{ github.run_id }}", restore-keys: "ccache-zte-honk-ib-\nccache-zte-ib-"}
+      - shell: bash
+        run: |
+          mkdir -p openwrt/.ccache
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache --max-size=5G
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s || true
+      - uses: actions/cache/restore@v4
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('honk-src/Cargo.lock', 'honk-src/crates/honk-ebpf/Cargo.lock') }}
+          restore-keys: |
+            cargo-
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.rustup/toolchains
+          key: rustup-${{ steps.resolve.outputs.stable }}-${{ steps.resolve.outputs.ebpf }}-aarch64-musl
+          restore-keys: |
+            rustup-${{ steps.resolve.outputs.stable }}-
+      # honk 从源码编：Rust stable+aarch64-musl、eBPF nightly、
+      # bpf-linker（pins.env 锁定+SHA256）；不缓存 cargo target（数 GB）。
+      - name: Install Rust toolchains and pinned bpf-linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_STABLE" --profile minimal --target aarch64-unknown-linux-musl
+          rustup toolchain install "$RUST_EBPF" --profile minimal --component rust-src --component llvm-tools
+          rustc --version; cargo --version
+          set -a; source honk-src/.github/ci/pins.env; set +a
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bpf-linker.tar.zst" "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$HOME/.cargo/bin"
+          "$HOME/.cargo/bin/bpf-linker" --version
+      - name: Prepare
+        shell: bash
+        env: {OPENWRT_DIR: "${{ github.workspace }}/openwrt", HONK_SRC: "${{ github.workspace }}/honk-src", PKGS_DIR: "${{ github.workspace }}/owrt-packages", CONFIG_SEED: "${{ github.workspace }}/ci/config/zte-g7615-g7615v2.config", OVERLAY_DIR: "${{ github.workspace }}/ci/files", META_DIR: "${{ github.workspace }}/artifacts-meta", DISABLE_FLOW_OFFLOAD: "${{ inputs.disable_flow_offload }}"}
+        run: bash ci/scripts/prepare.sh
+      - name: Download
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make download -j8; find dl -type f -size -1024c -delete; make download -j8
+      # toolchain 缓存：staging+build stamps 一起存；key 只绑源码 SHA +
+      # honk 标记（prepare/workflow 修复不进 key，免得每轮修复冷编），
+      # 不跨源码 SHA prefix restore。PT1570 版 usable 恒 false 未查清，
+      # 这里 tc_stamp 只作诊断不作硬条件，gcc 能跑+tools stamp 在即用，
+      # 校验不过删树冷编不杀构建。
+      - name: Restore toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-zte-honk-${{ steps.resolve.outputs.source_sha }}
+      - name: Verify restored toolchain (fallback to rebuild if bad)
+        id: toolchain-verify
+        shell: bash
+        env: {CACHE_HIT: "${{ steps.toolchain-cache.outputs.cache-hit }}"}
+        run: |
+          usable=false
+          echo "toolchain cache hit: ${CACHE_HIT:-false}"
+          if [ "$CACHE_HIT" = "true" ]; then
+            gcc_bin="$(ls openwrt/staging_dir/toolchain-*/bin/*-openwrt-linux-*-gcc 2>/dev/null | head -n1 || true)"
+            tools_stamp="$(ls openwrt/staging_dir/host/stamp/.tools_compile* 2>/dev/null | head -n1 || true)"
+            tc_stamp="$(ls openwrt/staging_dir/toolchain-*/stamp/.toolchain_compile* 2>/dev/null | head -n1 || true)"
+            echo "gcc=$gcc_bin tools_stamp=$tools_stamp tc_stamp=$tc_stamp"
+            ls openwrt/staging_dir/ 2>/dev/null || true
+            if [ -n "$gcc_bin" ] && [ -x "$gcc_bin" ] && \
+               "$gcc_bin" --version >/dev/null 2>&1 && [ -n "$tools_stamp" ]; then
+              find openwrt/staging_dir/host/stamp -type f -exec touch {} + 2>/dev/null || true
+              find openwrt/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+              for d in openwrt/build_dir/host openwrt/build_dir/hostpkg openwrt/build_dir/toolchain-*; do
+                [ -d "$d" ] && find "$d" -name '.built*' -exec touch {} + || true
+              done
+              du -sh openwrt/staging_dir/host openwrt/staging_dir/hostpkg openwrt/staging_dir/toolchain-* 2>/dev/null || true
+              usable=true
+            else
+              echo "::warning::toolchain cache incomplete; discarding and rebuilding"
+              rm -rf openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+                openwrt/staging_dir/toolchain-* openwrt/build_dir/host \
+                openwrt/build_dir/hostpkg openwrt/build_dir/toolchain-*
+            fi
+          fi
+          echo "usable=$usable" >> "$GITHUB_OUTPUT"
+          echo "toolchain cache usable: $usable"
+      - name: Toolchain
+        if: steps.toolchain-verify.outputs.usable != 'true'
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make tools/compile toolchain/compile -j"$(nproc)"
+          du -sh staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* 2>/dev/null || true
+      - name: Save toolchain cache
+        if: steps.toolchain-verify.outputs.usable != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-zte-honk-${{ steps.resolve.outputs.source_sha }}
+      - if: always()
+        uses: actions/cache/save@v4
+        with: {path: openwrt/dl, key: "dl-zte-honk-ib-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default') }}"}
+      - if: always()
+        uses: actions/cache/save@v4
+        with: {path: openwrt/.ccache, key: "ccache-zte-honk-ib-${{ github.run_id }}"}
+      - name: Kernel + verify BTF
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C openwrt target/linux/compile -j"$(nproc)"
+          OPENWRT_DIR="$GITHUB_WORKSPACE/openwrt" bash ci/scripts/verify-kernel.sh
+      # honk 先编 fail-fast（kernel 已编，kmod 依赖 .config 已生成）：
+      # Rust stable+eBPF nightly 编 honk-core，native-ui 嵌 doona。
+      - name: Compile honk first (fail fast on Rust/eBPF/doona)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make package/honk/compile package/luci-app-honk/compile -j"$(nproc)"; then
+            echo "::error::honk compile failed; rerunning single-thread verbose"
+            make package/honk/compile -j1 V=s
+            exit 1
+          fi
+          bin="$(find build_dir -maxdepth 3 -path '*/honk-*/honk-core' -type f | head -n1 || true)"
+          test -n "$bin"
+          file "$bin"; readelf -h "$bin" | grep -q 'AArch64'
+          readelf -l "$bin" | grep -q '/lib/ld-musl-'
+          grep -aq 'index.html' "$bin"
+          grep -aq "$HONK_GIT_TAG" "$bin"
+          ls -lh "$bin"; df -h /
+      - if: success() && steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('honk-src/Cargo.lock', 'honk-src/crates/honk-ebpf/Cargo.lock') }}
+      # 清理只删源码 checkout；不删 Rust 工具链/honk target/.git
+      # （AUTOREBUILD / REVISION=unknown 教训）。touch .built 用 find 兜底。
+      - name: Free disk before firmware build (keep Rust and .git)
+        shell: bash
+        run: |
+          df -h /
+          rm -rf honk-src owrt-packages
+          find openwrt/build_dir -path '*honk*' -name '.built*' -exec touch {} + || true
+          command -v cargo; cargo --version
+          test -d openwrt/.git
+          rev="$(cd openwrt && TOPDIR="$PWD" bash scripts/getver.sh)"
+          echo "REVISION=$rev"; test -n "$rev"; test "$rev" != "unknown"
+          df -h /
+      - name: Build firmware + ImageBuilder
+        timeout-minutes: 180
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d .git
+          rev="$(TOPDIR="$PWD" bash scripts/getver.sh)"; echo "REVISION=$rev"; test "$rev" != "unknown"
+          make -j"$(nproc)" || { echo "::warning::parallel build failed; verbose single-thread retry"; make -j1 V=s; }
+          ccache -s || true; df -h /
+      - if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with: {path: openwrt/.ccache, key: "ccache-zte-honk-ib-final-${{ github.run_id }}"}
+      # 先收集 meta 并上传 IB/固件，再严格校验（校验 bug 不能丢 IB）
+      - name: Collect meta
+        shell: bash
+        env: {SOURCE_SHA: "${{ steps.resolve.outputs.source_sha }}", HONK_SHA: "${{ steps.resolve.outputs.honk_sha }}", PACKAGES_SHA: "${{ steps.resolve.outputs.packages_sha }}"}
+        run: |
+          set -euo pipefail
+          ls -lh openwrt/bin/targets/zte/zx279133/
+          ls openwrt/bin/targets/zte/zx279133/*imagebuilder* >/dev/null || { echo "::error::no IB tarball; CONFIG_IB dropped?"; grep -E '^CONFIG_IB' openwrt/.config || true; exit 1; }
+          mkdir -p artifacts-meta
+          manifest="$(ls openwrt/bin/targets/zte/zx279133/*.manifest | head -n1 || true)"
+          [ -n "$manifest" ] && cp "$manifest" artifacts-meta/ || echo "::warning::no manifest found"
+          cp openwrt/.config artifacts-meta/full.config
+          (cd openwrt/bin/targets/zte/zx279133 && sha256sum *-zte_g7615-* *-zte_g7615v2-* > "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS") || true
+          {
+            echo "source=${{ inputs.source_repo }}@${{ inputs.source_ref }} $SOURCE_SHA"
+            echo "honk=${{ inputs.honk_repo }}@${{ inputs.honk_ref }} $HONK_SHA (doona embedded via native-ui)"
+            echo "honk_version=$HONK_VERSION tag=$HONK_GIT_TAG"
+            echo "owrt_packages=daeuniverse/openwrt-packages@dc6714316c6a56522da8395e6c18e6122541954e $PACKAGES_SHA"
+            echo "disable_flow_offload=${{ inputs.disable_flow_offload }}"
+          } > artifacts-meta/BUILD-INFO.txt
+          cat artifacts-meta/BUILD-INFO.txt; cat artifacts-meta/SHA256SUMS || true
+      - uses: actions/upload-artifact@v4
+        with: {name: "zte-honk-imagebuilder-${{ steps.resolve.outputs.source_sha }}", path: "openwrt/bin/targets/zte/zx279133/*imagebuilder*", if-no-files-found: error, retention-days: 90}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "zte-g7615-g7615v2-honk-base-${{ steps.resolve.outputs.source_sha }}"
+          path: |
+            openwrt/bin/targets/zte/zx279133/*-zte_g7615-*
+            openwrt/bin/targets/zte/zx279133/*-zte_g7615v2-*
+            artifacts-meta/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify IB + firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$(ls openwrt/bin/targets/zte/zx279133/*.manifest | head -n1)"
+          for p in honk honk-geodata luci-app-honk vmlinux-btf-builtin dnsmasq-full firewall4 ip-full; do
+            grep -E "^$p - " "$manifest" || { echo "::error::$p not in manifest"; cat "$manifest"; exit 1; }
+          done
+          grep -E '^honk - 0.1.0_beta8' "$manifest" || { echo "::error::honk version != 0.1.0_beta8"; exit 1; }
+          if grep -E '^(daed|luci-app-daed|dae) - ' "$manifest"; then
+            echo "::error::daed/dae present in manifest; this build must not contain them"; exit 1; fi
+          # pon/fttr 是 DEVICE_PACKAGES 的 =m 包，不在 generic manifest，
+          # 查 bin/packages apk（进 IB 包仓库供 package-image 选入）
+          for p in zte-pon-tools luci-app-zte-pon zte-fttrd luci-app-zte-fttr v2ray-geoip v2ray-geosite kmod-nft-core kmod-nfnetlink-queue kmod-nf-conntrack; do
+            found="$(find openwrt/bin/packages -name "${p}*.apk" -print -quit || true)"
+            [ -n "$found" ] || { echo "::error::$p apk not in bin/packages (missing from IB repo)"; exit 1; }
+            echo "OK $p: $found"
+          done
+          for dev in zte_g7615 zte_g7615v2; do
+            ls openwrt/bin/targets/zte/zx279133/*-${dev}-*sysupgrade* >/dev/null
+            ls openwrt/bin/targets/zte/zx279133/*-${dev}-*initramfs* >/dev/null
+          done
+          echo "verify OK"
+      - name: Publish IB release
+        if: success()
+        env: {GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}"}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="imagebuilder-${{ steps.resolve.outputs.source_sha }}"
+          gh release create "$tag" --title "ZTE honk ImageBuilder ${{ steps.resolve.outputs.source_sha }}" --notes "Standalone ImageBuilder (zte/zx279133 dual profile, honk/doona + pon). Use package-image to assemble." openwrt/bin/targets/zte/zx279133/*imagebuilder* || gh release upload "$tag" openwrt/bin/targets/zte/zx279133/*imagebuilder* --clobber
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: {name: zte-honk-ib-build-logs, path: "openwrt/logs/**\nartifacts-meta/*", if-no-files-found: warn, retention-days: 7}
